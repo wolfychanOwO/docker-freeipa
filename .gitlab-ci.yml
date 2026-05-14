@@ -1,0 +1,46 @@
+stages:
+  - build
+  - push
+  - clear
+  - awx-job
+
+build-image:
+  stage: build
+  tags:
+    - shell
+  script:
+    - echo "Загружаем RootFS..."
+    - wget "$ROOTFS_REPO_URL/$ROOTFS_NAME" -O rootfs-systemd-x86_64.tar.xz
+    - docker build --no-cache -t "$REPO_URL/$IMAGE_NAME:v$BASE_VERSION.$CI_PIPELINE_IID" -f $CI_PROJECT_DIR/Dockerfile.altlinux-systemd $CI_PROJECT_DIR
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master") || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'
+
+push-image:
+  stage: push
+  tags:
+    - shell
+  script:
+    - echo "$REPO_USER $REPO_USER_PASS $REPO_URL $IMAGE_NAME $BASE_VERSION $CI_PIPELINE_IID"
+    - docker login -u "$REPO_USER" -p "$REPO_USER_PASS" "$REPO_URL"
+    - docker push "$REPO_URL/$IMAGE_NAME:v$BASE_VERSION.$CI_PIPELINE_IID"
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master") || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'
+
+clear-environment:
+  stage: clear
+  tags:
+    - shell
+  script:
+    - docker rmi -f "$REPO_URL/$IMAGE_NAME:v$BASE_VERSION.$CI_PIPELINE_IID"
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master") || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'
+
+trigger-awx-job:
+  stage: awx-job
+  tags:
+    - shell
+  script:
+    - echo "{\"image_name\":\"$REPO_URL/$IMAGE_NAME:v$BASE_VERSION.$CI_PIPELINE_IID\"}" > /tmp/webhook-payload.json
+    - "curl -X POST -k \"$AWX_WEBHOOK_DEPLOY_SERVER_URL\" -H \"X-Gitlab-Token: $AWX_WEBHOOK_DEPLOY_SERVER_KEY\" -H 'Content-Type: application/json' --data-binary '@/tmp/webhook-payload.json'"
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master") || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'

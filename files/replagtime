@@ -1,0 +1,49 @@
+#!/bin/bash
+#
+# Author: Алексей Бостанджян
+#
+# Скрипт показывает временной лаг и статус репликации данных между всеми FreeIPA репликами в домене
+#
+
+get_password() {
+  local __password
+  read -s __password
+  echo "$__password"
+}
+
+read -p "Введите имя пользователя FreeIPA: " ipauser
+echo -n "Введите пароль для пользователя $ipauser: "
+bind_pw=$(get_password)
+echo ""
+echo -n "Введите пароль для Directory Manager: "
+dm_pw=$(get_password)
+echo ""
+
+echo $bind_pw | kinit $ipauser >/dev/null 2>&1
+
+# Получаем суффикс
+suffix=$(ipa topologysuffix-find domain 2>/dev/null | grep 'Managed LDAP suffix DN:' | awk '{print $NF}')
+
+# Получаем список серверов
+servers=$(ipa config-show 2>/dev/null | grep 'IPA masters:' | tr ',' '\n' | awk '{print $NF}')
+
+# Проходим по всем серверам
+for server in $servers; do
+  echo -e "\n#####################################################"
+  echo "IPA Master: $server"
+  # Получаем список соглашений репликации и извлекаем поле cn
+  replication_agreements=$(dsconf -w="$dm_pw" -D "cn=Directory Manager" ldap://$server repl-agmt list --suffix "$suffix" | grep 'cn:' | awk '{print $NF}')
+
+  # Проходим по каждому соглашению репликации
+  for agreement in $replication_agreements; do
+    echo "+++++++++++++++++++++++++++++++++++++++++++++++++++++"
+    echo "Checking agreement: $agreement"
+    dsconf -w="$dm_pw" -D "cn=Directory Manager" ldap://$server repl-agmt status \
+      --suffix="$suffix" \
+      --bind-dn "uid=$ipauser, cn=users, cn=accounts, $suffix" \
+      --bind-passwd="$bind_pw" \
+      $agreement | awk '/Replication Status:|Replication Lag Time:/'
+  done
+done
+
+kdestroy -p $ipauser

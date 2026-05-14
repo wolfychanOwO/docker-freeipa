@@ -1,0 +1,31 @@
+---
+- name: Update freeipa container
+  hosts: all
+  serial: 1
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: docker-compose down
+      ansible.builtin.shell: "docker-compose -f /data/docker-compose.yml down && docker volume prune --force"
+
+    - name: Uncomment extra repo
+      ansible.builtin.lineinfile:
+        path: "/data/docker-compose.yml"
+        regexp: '(^\s+image:\s+).*'
+        line: '\1 {{ awx_webhook_payload.image_name }}'
+        backrefs: yes
+        backup: yes
+
+    - name: docker-compose up
+      ansible.builtin.shell: "docker-compose -f /data/docker-compose.yml up -d"
+
+    - name: Check that update finished successfully
+      ansible.builtin.shell: "docker logs -f freeipa | grep -a 'The ipa-server-upgrade command was successful'"
+      register: result_update
+      until: result_update.stdout.find("The ipa-server-upgrade command was successful") != -1
+      retries: 10
+      delay: 2
+
+    - name: Set pause for 1 min
+      ansible.builtin.pause:
+        minutes: 1

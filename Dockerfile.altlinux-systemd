@@ -1,0 +1,97 @@
+FROM scratch
+ADD rootfs-systemd-x86_64.tar.xz /
+
+# Set prompt, timezone and locale
+RUN rm -rf /etc/localtime; \
+	ln -s /usr/share/zoneinfo/Europe/Moscow /etc/localtime; \
+	echo "LANG=en_US.UTF-8" > /etc/locale.conf; \
+	# sed -i 's/LANGUAGE=POSIX/LANGUAGE=en_US.UTF-8/; s/LANG=POSIX/LANG=en_US.UTF-8/' /root/.i18n; \
+	echo "export LANG=en_US.UTF-8" >> /root/.bashrc; \
+    echo "export LC_MESSAGES=en_US.UTF-8" >> /root/.bashrc; \
+	echo 'PS1="\[\e[1;32m\](CONTAINER)\[\e[0m\][\u@\h \W]\$ "' > /etc/bashrc.d/pretty_prompt.sh
+COPY files/i18n /etc/sysconfig/
+
+RUN true > /etc/security/limits.d/50-defaults.conf
+
+RUN groupadd -g 288 kdcproxy ; useradd -u 288 -g 288 -c 'IPA KDC Proxy User' -d '/var/lib/kdcproxy' -s '/sbin/nologin' kdcproxy
+RUN groupadd -g 289 ipaapi; useradd -u 289 -g 289 -c 'IPA Framework User' -r -d / -s '/sbin/nologin' ipaapi
+
+RUN ln -sv /lib/systemd/systemd /usr/sbin/init
+
+COPY altsp.list /etc/apt/sources.list.d/
+RUN apt-get update --fix-missing
+RUN apt-get install -y patch pam sudo vim-console chrony iputils freeipa-server freeipa-server-dns freeipa-healthcheck freeipa-client-epn bind-utils strace tzdata
+
+WORKDIR /
+
+# Move configuration and data to data volume
+COPY patches/altlinux.patch patches/system-auth.patch /root/
+RUN set -o pipefail ; patch --verbose -p0 --fuzz=0 < /root/altlinux.patch | tee /dev/stderr | sed -n 's/^patching file //;T;/\.py$/p' | xargs /usr/bin/python3 -m compileall
+RUN set -o pipefail ; patch --verbose -p0 --fuzz=0 < /root/system-auth.patch
+RUN rm -rvf /root/*.patch
+
+ENV container=oci
+ 
+# Establish reasonably low open files limit in the container
+RUN echo "DefaultLimitNOFILE=65536" >> /etc/systemd/system.conf
+ 
+STOPSIGNAL SIGRTMIN+3
+
+COPY container-ipa.target /lib/systemd/system/
+RUN systemctl set-default container-ipa.target
+
+RUN rm -rf -v /etc/systemd/system/multi-user.target.wants \
+	&& mkdir /etc/systemd/system/container-ipa.target.wants \
+	&& ln -s /etc/systemd/system/container-ipa.target.wants /etc/systemd/system/multi-user.target.wants
+
+RUN systemd-tmpfiles --remove --create
+ 
+# Ipa exporter install
+COPY ipahealthcheck_exporter/ipahealthcheck_exporter /usr/local/bin/
+COPY ipahealthcheck_exporter.service /lib/systemd/system/ipahealthcheck_exporter.service
+RUN  ln -s /lib/systemd/system/ipahealthcheck_exporter.service /etc/systemd/system/multi-user.target.wants/ipahealthcheck_exporter.service
+
+# Установка дополнительных скриптов
+COPY files/replagtime /usr/local/bin/
+
+COPY ipaplatform-altlinux.conf /usr/lib/systemd/system.conf.d/ipaplatform-override.conf
+ENV IPAPLATFORM_OVERRIDE=altlinux
+
+COPY journald-storage.conf /usr/lib/systemd/journald.conf.d/storage.conf
+ 
+RUN mv /usr/sbin/ipa-join /usr/sbin/ipa-join.orig
+COPY ipa-join /usr/sbin/ipa-join
+COPY files/ipa-options-ext.conf /etc/bind/
+COPY files/ipa-ext.conf /etc/bind/
+ 
+COPY utils/prepare-volume-template utils/populate-volume-from-template utils/extract-rpm-upgrade-scriptlets /usr/local/bin/
+COPY volume-data-list volume-tmp-list volume-data-autoupdate /etc/
+RUN /usr/local/bin/prepare-volume-template /etc/volume-data-list /data
+RUN /usr/local/bin/prepare-volume-template /etc/volume-tmp-list /tmp
+RUN /usr/local/bin/extract-rpm-upgrade-scriptlets
+
+RUN sed -i 's@/etc/named.keytab@/data/etc/named.keytab@g' /usr/lib64/python3/site-packages/ipaplatform/altlinux/paths.py
+RUN sed -i 's@/etc/pam.d@/data/etc/pam.d@g' /etc/control.d/facilities/*
+
+# Без изменений krb5kdc и kadmin переодичеки не поднимаются при перезапуске, так как пытаются подняться перед dirsrv
+RUN sed -i 's/slapd.service/dirsrv.target/g' /lib/systemd/system/krb5kdc.service
+RUN sed -i 's/After=/&krb5kdc.service /g' /lib/systemd/system/kadmin.service 
+
+RUN echo 2.0 > /etc/volume-version
+VOLUME [ "/var/lib/gssproxy", "/var/tmp", "/tmp", "/run", "/data", "/var/log/journal" ]
+
+# Configure master/replica upon the first invocation
+COPY images/gosteh_logo_white_fin.png /usr/share/ipa/ui/images/product-name.png
+COPY images/gosteh_logo_white_fin_small.png /usr/share/ipa/ui/images/header-logo.png
+COPY init-data /usr/local/sbin/init
+COPY ipa-server-configure-first systemctl-exit-with-status ipa-volume-upgrade-* /usr/sbin/
+COPY ipa-server-configure-first.service ipa-server-upgrade.service ipa-server-update-self-ip-address.service /lib/systemd/system/
+COPY service-success-poweroff.conf /lib/systemd/system/ipa-server-configure-first.service.d/service-success-poweroff.conf.template
+RUN ln -sv /lib/systemd/system/ipa-server-configure-first.service /data-template/etc/systemd/system/container-ipa.target.wants/ipa-server-configure-first.service
+COPY exit-status.conf /lib/systemd/system/systemd-poweroff.service.d/
+
+EXPOSE 53/udp 53 80 443 389 636 88 464 88/udp 464/udp 123/udp
+ 
+RUN uuidgen > /data-template/build-id
+
+ENTRYPOINT [ "/usr/local/sbin/init" ]

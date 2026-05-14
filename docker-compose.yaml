@@ -1,0 +1,22 @@
+version: "3.5"
+services:
+ 
+ #FreeIPA
+  freeipa:
+    image: 127.0.0.1:5000/freeipa-systemd:2.0 
+    container_name: freeipa
+    restart: unless-stopped
+    network_mode: "host"
+    tmpfs:
+      - /run
+      - /tmp
+      - /var/tmp
+    # Без cap_add: ALL не запускается gssproxy.service
+    cap_add:
+      - ALL
+    volumes:
+      - /data/freeipa-data:/data
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      - /etc/localtime:/etc/localtime:ro
+    command:
+      - ipa-server-install
